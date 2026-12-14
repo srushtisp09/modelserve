@@ -1,0 +1,29 @@
+{
+  "model_dir": "models\\distilbert-sst2",
+  "runs": 200,
+  "warmup_runs": 20,
+  "latency_ms": {
+    "mean": 18.28949900000225,
+    "p50": 18.127449999155942,
+    "p95": 20.192990000214195,
+    "p99": 21.24738900023658
+  },
+  "throughput_requests_per_second": 54.66055128062054,
+  "predictions": [
+    {
+      "sentence": "I loved this movie!",
+      "label": "POSITIVE",
+      "confidence": 0.9998778104782104
+    },
+    {
+      "sentence": "The plot was dull and predictable.",
+      "label": "NEGATIVE",
+      "confidence": 0.999816358089447
+    },
+    {
+      "sentence": "The acting was okay, but the story felt slow.",
+      "label": "NEGATIVE",
+      "confidence": 0.9994773268699646
+    }
+  ]
+}

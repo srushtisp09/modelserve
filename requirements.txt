@@ -3,6 +3,7 @@ uvicorn[standard]
 onnxruntime
 onnx
 onnxscript
+torch
 transformers
 numpy
 pydantic
