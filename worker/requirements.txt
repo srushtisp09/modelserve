@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+onnxruntime
+numpy
+pydantic
+prometheus-client
+tokenizers
+transformers
