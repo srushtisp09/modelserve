@@ -2,10 +2,10 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt ./worker/requirements.txt
-RUN pip install --no-cache-dir -r worker/requirements.txt
+COPY worker/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . ./worker/
+COPY worker/ ./worker/
 
 ENV MODEL_DIR=/models/distilbert-sst2
 

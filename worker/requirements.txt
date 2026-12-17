@@ -1,8 +1,8 @@
-fastapi
-uvicorn[standard]
-onnxruntime
-numpy
-pydantic
-prometheus-client
-tokenizers
-transformers
+fastapi==0.168.0
+uvicorn[standard]==0.57.0
+onnxruntime==1.32.0
+numpy==2.5.5
+pydantic==2.14.4
+prometheus-client==0.26.0
+transformers==5.27.1
+tokenizers==0.23.3

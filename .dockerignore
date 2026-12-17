@@ -1,0 +1,12 @@
+.venv
+.git
+__pycache__
+*.pyc
+.pytest_cache
+.vscode
+models
+bench
+docs
+tests
+*.onnx
+*.pt
