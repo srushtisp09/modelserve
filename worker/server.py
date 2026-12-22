@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+from asyncio import Future, Queue
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -49,6 +52,17 @@ BATCH_SIZE = Histogram(
     buckets=(1, 2, 4, 8, 16, 32, 64),
     registry=REGISTRY,
 )
+EXECUTED_BATCH_SIZE = Histogram(
+    "executed_batch_size",
+    "Number of texts passed to each model inference call",
+    buckets=(1, 2, 4, 8, 16, 32, 64),
+    registry=REGISTRY,
+)
+BATCH_QUEUE_WAIT = Histogram(
+    "batch_queue_wait_seconds",
+    "Time requests wait in the batch queue before a batch starts",
+    registry=REGISTRY,
+)
 WARMUP_DURATION = Gauge(
     "worker_warmup_seconds",
     "Time spent warming up the model during application startup",
@@ -83,6 +97,15 @@ class HealthResponse(BaseModel):
     status: str
 
 
+@dataclass(slots=True)
+class QueuedRequest:
+    """A prediction request waiting for dynamic batching."""
+
+    texts: list[str]
+    future: Future[list[Prediction]]
+    queued_at: float
+
+
 def infer_batch(
     texts: list[str],
     tokenizer: PreTrainedTokenizerBase,
@@ -114,6 +137,69 @@ def infer_batch(
     ]
 
 
+async def batch_requests(
+    app: FastAPI,
+    queue: Queue[QueuedRequest],
+    max_batch_size: int,
+    max_batch_wait_seconds: float,
+) -> None:
+    """Consume queued requests and execute one bounded batch at a time."""
+    pending_request: QueuedRequest | None = None
+    while True:
+        if pending_request is None:
+            first_request = await queue.get()
+        else:
+            first_request = pending_request
+            pending_request = None
+        deadline = time.perf_counter() + max_batch_wait_seconds
+        requests = [first_request]
+        text_count = len(first_request.texts)
+
+        while text_count < max_batch_size:
+            try:
+                request = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                timeout = max(0.0, deadline - time.perf_counter())
+                if timeout == 0:
+                    break
+                try:
+                    request = await asyncio.wait_for(queue.get(), timeout)
+                except TimeoutError:
+                    break
+            if text_count + len(request.texts) > max_batch_size:
+                pending_request = request
+                break
+            requests.append(request)
+            text_count += len(request.texts)
+
+        batch_start = time.perf_counter()
+        for request in requests:
+            BATCH_QUEUE_WAIT.observe(batch_start - request.queued_at)
+        EXECUTED_BATCH_SIZE.observe(text_count)
+
+        try:
+            results = await run_in_threadpool(
+                infer_batch,
+                [text for request in requests for text in request.texts],
+                app.state.tokenizer,
+                app.state.session,
+            )
+        except Exception as exc:
+            for request in requests:
+                if not request.future.done():
+                    request.future.set_exception(exc)
+            continue
+
+        result_offset = 0
+        for request in requests:
+            result_count = len(request.texts)
+            if not request.future.done():
+                request.future.set_result(
+                    results[result_offset : result_offset + result_count]
+                )
+            result_offset += result_count
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Load the tokenizer and ONNX session when the application starts."""
@@ -131,6 +217,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     app.state.tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
     app.state.model_name = model_dir.name
+    app.state.batching_enabled = (
+        os.environ.get("BATCHING_ENABLED", "true").lower() == "true"
+    )
+    app.state.max_batch_size = int(os.environ.get("MAX_BATCH_SIZE", "32"))
+    app.state.max_batch_wait_seconds = (
+        float(os.environ.get("MAX_BATCH_WAIT_MS", "5")) / 1000
+    )
+    if app.state.max_batch_size < 1:
+        raise ValueError("MAX_BATCH_SIZE must be a positive integer")
+    if app.state.max_batch_wait_seconds < 0:
+        raise ValueError("MAX_BATCH_WAIT_MS must be zero or greater")
 
     short_sentence = "A short dummy sentence warms up the model."
     long_sentence = (
@@ -160,7 +257,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     WARMUP_DURATION.set(warmup_seconds)
     logger.info("Model warm-up completed in %.3f seconds", warmup_seconds)
 
-    yield
+    app.state.batch_queue = Queue()
+    app.state.batcher_task = None
+    if app.state.batching_enabled:
+        app.state.batcher_task = asyncio.create_task(
+            batch_requests(
+                app,
+                app.state.batch_queue,
+                app.state.max_batch_size,
+                app.state.max_batch_wait_seconds,
+            )
+        )
+
+    try:
+        yield
+    finally:
+        if app.state.batcher_task is not None:
+            app.state.batcher_task.cancel()
+            try:
+                await app.state.batcher_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(lifespan=lifespan)
@@ -173,12 +290,20 @@ async def predict(payload: PredictRequest) -> PredictResponse:
     BATCH_SIZE.observe(len(payload.texts))
     start_time = time.perf_counter()
     try:
-        results = await run_in_threadpool(
-            infer_batch,
-            payload.texts,
-            app.state.tokenizer,
-            app.state.session,
-        )
+        if app.state.batching_enabled:
+            loop = asyncio.get_running_loop()
+            future = loop.create_future()
+            await app.state.batch_queue.put(
+                QueuedRequest(payload.texts, future, time.perf_counter())
+            )
+            results = await future
+        else:
+            results = await run_in_threadpool(
+                infer_batch,
+                payload.texts,
+                app.state.tokenizer,
+                app.state.session,
+            )
     finally:
         elapsed_seconds = time.perf_counter() - start_time
         REQUEST_LATENCY.observe(elapsed_seconds)

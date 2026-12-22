@@ -1,0 +1,14 @@
+{
+  "label": "batching-fixed-max32-wait5ms",
+  "concurrency": 16,
+  "duration": 30.0,
+  "total_requests": 738,
+  "errors": 0,
+  "requests_per_second": 24.33163776983531,
+  "latency_ms": {
+    "mean": 646.8421532527977,
+    "p50": 506.05890003498644,
+    "p95": 1395.8671649626906,
+    "p99": 2114.1491249983665
+  }
+}

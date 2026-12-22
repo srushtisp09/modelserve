@@ -1,0 +1,7 @@
+{
+  "n_examples": 872,
+  "fp32_accuracy": 0.9105504587155964,
+  "int8_accuracy": 0.9048165137614679,
+  "accuracy_drop_points": 0.5733944954128489,
+  "fp32_int8_agreement": 0.9782110091743119
+}

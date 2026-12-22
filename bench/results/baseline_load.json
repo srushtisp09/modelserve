@@ -1,0 +1,14 @@
+{
+  "label": "baseline-no-batching",
+  "concurrency": 16,
+  "duration": 30.0,
+  "total_requests": 1130,
+  "errors": 0,
+  "requests_per_second": 37.31211131387136,
+  "latency_ms": {
+    "mean": 416.9949636285696,
+    "p50": 174.68439997173846,
+    "p95": 1546.6355250624467,
+    "p99": 3329.582815960749
+  }
+}

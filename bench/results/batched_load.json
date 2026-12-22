@@ -1,0 +1,14 @@
+{
+  "label": "batching-on-max32-wait5ms",
+  "concurrency": 16,
+  "duration": 30.0,
+  "total_requests": 661,
+  "errors": 0,
+  "requests_per_second": 21.42233061794624,
+  "latency_ms": {
+    "mean": 729.4293066563152,
+    "p50": 682.4321000603959,
+    "p95": 1211.3221999024972,
+    "p99": 1518.8620799919574
+  }
+}
