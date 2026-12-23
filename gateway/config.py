@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -33,6 +34,8 @@ class Settings:
     upstream_timeout_seconds: float
     max_retries: int
     worker_urls: tuple[str, ...] = ()
+    health_check_interval_seconds: float = 5.0
+    health_check_timeout_seconds: float = 1.0
 
     def __post_init__(self):
         urls = self.worker_urls or (self.worker_url,)
@@ -60,6 +63,19 @@ def get_settings() -> Settings:
     rate_limit = int(os.environ.get("RATE_LIMIT_PER_MINUTE", "60"))
     timeout = float(os.environ.get("UPSTREAM_TIMEOUT_SECONDS", "10"))
     max_retries = int(os.environ.get("MAX_RETRIES", "2"))
+
+    health_interval = float(
+        os.environ.get("HEALTH_CHECK_INTERVAL_SECONDS", "5")
+    )
+    health_timeout = float(
+        os.environ.get("HEALTH_CHECK_TIMEOUT_SECONDS", "1")
+    )
+
+    if not math.isfinite(health_interval) or health_interval <= 0:
+        raise ValueError("Invalid health check interval")
+
+    if not math.isfinite(health_timeout) or health_timeout <= 0:
+        raise ValueError("Invalid health check timeout")
 
     if rate_limit <= 0:
         raise ValueError("RATE_LIMIT_PER_MINUTE must be positive")
@@ -93,4 +109,6 @@ def get_settings() -> Settings:
         rate_limit_per_minute=rate_limit,
         upstream_timeout_seconds=timeout,
         max_retries=max_retries,
+        health_check_interval_seconds=health_interval,
+        health_check_timeout_seconds=health_timeout,
     )

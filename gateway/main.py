@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
 import httpx
@@ -16,6 +16,7 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
     Counter,
+    Gauge,
     Histogram,
     generate_latest,
 )
@@ -26,6 +27,7 @@ from starlette.responses import Response
 from gateway.auth import authenticate
 from gateway.config import Settings, get_settings
 from gateway.load_balancer import RoundRobinLoadBalancer
+from gateway.health_monitor import WorkerHealthMonitor
 from gateway.ratelimit import TokenBucketRateLimiter
 
 
@@ -73,6 +75,20 @@ WORKER_REQUEST_COUNT = Counter(
 )
 
 
+WORKER_HEALTH = Gauge(
+    "gateway_worker_healthy",
+    "Worker health status: 1 healthy, 0 unhealthy",
+    ["worker"],
+    registry=REGISTRY,
+)
+
+HEALTHY_WORKER_COUNT = Gauge(
+    "gateway_healthy_workers",
+    "Number of healthy inference workers",
+    registry=REGISTRY,
+)
+
+
 class PredictRequest(BaseModel):
     """Request containing a batch of texts."""
 
@@ -116,7 +132,6 @@ class RequestMetricsMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Initialize and close the shared HTTP client."""
 
     settings: Settings = app.state.settings
 
@@ -124,9 +139,33 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         timeout=settings.upstream_timeout_seconds,
     )
 
+    app.state.health_client = httpx.AsyncClient(
+        timeout=settings.health_check_timeout_seconds,
+    )
+
+    monitor = WorkerHealthMonitor(
+        load_balancer=app.state.load_balancer,
+        client=app.state.health_client,
+        interval_seconds=settings.health_check_interval_seconds,
+        timeout_seconds=settings.health_check_timeout_seconds,
+    )
+
+    app.state.health_monitor = monitor
+    monitor_task = None
+
     try:
+        await monitor.check_all()
+        monitor_task = asyncio.create_task(monitor.run())
         yield
+
     finally:
+        if monitor_task is not None:
+            monitor_task.cancel()
+
+            with suppress(asyncio.CancelledError):
+                await monitor_task
+
+        await app.state.health_client.aclose()
         await app.state.http_client.aclose()
 
 
@@ -177,6 +216,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 exclude=attempted_workers
             )
 
+            if worker_url is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="No healthy inference workers available",
+                )
+
             attempted_workers.add(worker_url)
 
             WORKER_REQUEST_COUNT.labels(
@@ -216,8 +261,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     error_type="connection"
                 ).inc()
 
+                await app.state.load_balancer.mark_unhealthy(
+                    worker_url
+                )
+
+                if not await app.state.load_balancer.healthy_workers():
+                    raise HTTPException(
+                        status_code=503,
+                        detail="No healthy inference workers available",
+                    ) from None
+
                 if attempt < resolved_settings.max_retries:
-                    await asyncio.sleep(0.05 * (2 ** attempt))
                     continue
 
                 raise HTTPException(
@@ -302,54 +356,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/health")
-    async def health(
-        client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
-    ) -> dict[str, str]:
+    async def health() -> dict[str, str]:
 
-        async def check_worker(worker_url: str) -> bool:
+        healthy = await app.state.load_balancer.healthy_workers()
 
-            upstream_started = time.perf_counter()
-
-            try:
-                response = await client.get(
-                    f"{worker_url}/health"
-                )
-
-                if response.status_code != 200:
-                    UPSTREAM_ERROR_COUNT.labels(
-                        error_type=f"status_{response.status_code}"
-                    ).inc()
-                    return False
-
-                return True
-
-            except httpx.RequestError:
-
-                UPSTREAM_ERROR_COUNT.labels(
-                    error_type="connection"
-                ).inc()
-
-                return False
-
-            finally:
-                UPSTREAM_LATENCY.observe(
-                    time.perf_counter() - upstream_started
-                )
-
-        results = await asyncio.gather(
-            *(
-                check_worker(url)
-                for url in resolved_settings.worker_urls
-            )
-        )
-
-        if any(results):
-            return {"status": "ok"}
-
-        return {"status": "degraded"}
+        return {
+            "status": "ok" if healthy else "degraded"
+        }
 
     @app.get("/metrics")
     async def metrics() -> Response:
+
+        snapshot = await app.state.load_balancer.health_snapshot()
+
+        for worker_url, healthy in snapshot.items():
+            WORKER_HEALTH.labels(worker=worker_url).set(int(healthy))
+
+        HEALTHY_WORKER_COUNT.set(sum(snapshot.values()))
 
         return Response(
             content=generate_latest(REGISTRY),
