@@ -1,0 +1,14 @@
+{
+  "label": "int8-no-batching",
+  "concurrency": 16,
+  "duration": 30.0,
+  "total_requests": 1220,
+  "errors": 0,
+  "requests_per_second": 40.430432324383176,
+  "latency_ms": {
+    "mean": 389.0188285260324,
+    "p50": 168.8677000347525,
+    "p95": 1440.434930013725,
+    "p99": 2457.941086038479
+  }
+}
