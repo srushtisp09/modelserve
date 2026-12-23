@@ -4,26 +4,56 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    parsed = urlsplit(url)
+
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path
+    ):
+        raise ValueError(f"Invalid worker URL: {url}")
+
+    return url
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Gateway settings loaded from environment variables."""
-
     worker_url: str
     api_keys: tuple[str, ...]
     rate_limit_per_minute: int
     upstream_timeout_seconds: float
     max_retries: int
+    worker_urls: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        urls = self.worker_urls or (self.worker_url,)
+        urls = tuple(dict.fromkeys(normalize_url(url) for url in urls))
+
+        object.__setattr__(self, "worker_urls", urls)
+        object.__setattr__(self, "worker_url", urls[0])
 
 
 def get_settings() -> Settings:
-    """Load and validate gateway settings from the environment."""
     raw_api_keys = os.environ.get("API_KEYS")
+
     if not raw_api_keys:
         raise ValueError("API_KEYS environment variable is required")
 
-    api_keys = tuple(key.strip() for key in raw_api_keys.split(",") if key.strip())
+    api_keys = tuple(
+        key.strip()
+        for key in raw_api_keys.split(",")
+        if key.strip()
+    )
+
     if not api_keys:
         raise ValueError("API_KEYS must contain at least one key")
 
@@ -33,13 +63,32 @@ def get_settings() -> Settings:
 
     if rate_limit <= 0:
         raise ValueError("RATE_LIMIT_PER_MINUTE must be positive")
+
     if timeout <= 0:
         raise ValueError("UPSTREAM_TIMEOUT_SECONDS must be positive")
+
     if max_retries < 0:
         raise ValueError("MAX_RETRIES must be non-negative")
 
+    raw_worker_urls = os.environ.get("WORKER_URLS")
+
+    if raw_worker_urls is not None:
+        worker_urls = tuple(
+            url.strip()
+            for url in raw_worker_urls.split(",")
+            if url.strip()
+        )
+
+        if not worker_urls:
+            raise ValueError("WORKER_URLS must contain at least one URL")
+    else:
+        worker_urls = (
+            os.environ.get("WORKER_URL", "http://localhost:8001"),
+        )
+
     return Settings(
-        worker_url=os.environ.get("WORKER_URL", "http://localhost:8001").rstrip("/"),
+        worker_url=worker_urls[0],
+        worker_urls=worker_urls,
         api_keys=api_keys,
         rate_limit_per_minute=rate_limit,
         upstream_timeout_seconds=timeout,

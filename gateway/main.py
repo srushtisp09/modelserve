@@ -25,37 +25,50 @@ from starlette.responses import Response
 
 from gateway.auth import authenticate
 from gateway.config import Settings, get_settings
+from gateway.load_balancer import RoundRobinLoadBalancer
 from gateway.ratelimit import TokenBucketRateLimiter
 
 
 logger = logging.getLogger("gateway")
 
 REGISTRY = CollectorRegistry()
+
 REQUEST_COUNT = Counter(
     "gateway_requests_total",
     "Gateway requests by status code",
     ["status_code"],
     registry=REGISTRY,
 )
+
 REQUEST_LATENCY = Histogram(
     "gateway_request_latency_seconds",
     "Gateway request latency",
     registry=REGISTRY,
 )
+
 UPSTREAM_LATENCY = Histogram(
     "gateway_upstream_latency_seconds",
     "Worker request latency",
     registry=REGISTRY,
 )
+
 RATE_LIMITED_COUNT = Counter(
     "gateway_rate_limited_total",
     "Requests rejected by the gateway rate limiter",
     registry=REGISTRY,
 )
+
 UPSTREAM_ERROR_COUNT = Counter(
     "gateway_upstream_errors_total",
     "Worker request errors",
     ["error_type"],
+    registry=REGISTRY,
+)
+
+WORKER_REQUEST_COUNT = Counter(
+    "gateway_worker_requests_total",
+    "Prediction attempts routed to each worker",
+    ["worker"],
     registry=REGISTRY,
 )
 
@@ -74,16 +87,24 @@ class RequestMetricsMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+
         started = time.perf_counter()
         status_code = 500
+
         try:
             response = await call_next(request)
             status_code = response.status_code
             return response
+
         finally:
             elapsed = time.perf_counter() - started
-            REQUEST_COUNT.labels(status_code=str(status_code)).inc()
+
+            REQUEST_COUNT.labels(
+                status_code=str(status_code)
+            ).inc()
+
             REQUEST_LATENCY.observe(elapsed)
+
             logger.info(
                 "request method=%s path=%s status=%s latency_ms=%.2f",
                 request.method,
@@ -95,12 +116,14 @@ class RequestMetricsMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Open and close the shared worker HTTP client."""
+    """Initialize and close the shared HTTP client."""
+
     settings: Settings = app.state.settings
+
     app.state.http_client = httpx.AsyncClient(
-        base_url=settings.worker_url,
         timeout=settings.upstream_timeout_seconds,
     )
+
     try:
         yield
     finally:
@@ -108,18 +131,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 
 def get_http_client(request: Request) -> httpx.AsyncClient:
-    """Return the shared HTTP client for the current app."""
     return request.app.state.http_client
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    """Create a configured gateway application."""
+
     resolved_settings = settings or get_settings()
+
     app = FastAPI(lifespan=lifespan)
+
     app.state.settings = resolved_settings
+
+    app.state.load_balancer = RoundRobinLoadBalancer(
+        resolved_settings.worker_urls
+    )
+
     app.state.rate_limiter = TokenBucketRateLimiter(
         resolved_settings.rate_limit_per_minute
     )
+
     app.add_middleware(RequestMetricsMiddleware)
 
     @app.post("/v1/predict")
@@ -128,9 +158,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         identity: Annotated[str, Depends(authenticate)],
         client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
     ) -> dict[str, object]:
-        """Forward a validated prediction request to the worker."""
+
         try:
             await app.state.rate_limiter.check(identity)
+
         except HTTPException as exc:
             if exc.status_code == 429:
                 RATE_LIMITED_COUNT.inc()
@@ -138,52 +169,96 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         started = time.perf_counter()
         last_status = 0
+        attempted_workers: set[str] = set()
+
         for attempt in range(resolved_settings.max_retries + 1):
+
+            worker_url = await app.state.load_balancer.next_worker(
+                exclude=attempted_workers
+            )
+
+            attempted_workers.add(worker_url)
+
+            WORKER_REQUEST_COUNT.labels(
+                worker=worker_url
+            ).inc()
+
             upstream_started = time.perf_counter()
+
             try:
-                response = await client.post("/predict", json=payload.model_dump())
+                response = await client.post(
+                    f"{worker_url}/predict",
+                    json=payload.model_dump(),
+                )
+
             except httpx.TimeoutException:
-                UPSTREAM_LATENCY.observe(time.perf_counter() - upstream_started)
-                UPSTREAM_ERROR_COUNT.labels(error_type="timeout").inc()
+
+                UPSTREAM_LATENCY.observe(
+                    time.perf_counter() - upstream_started
+                )
+
+                UPSTREAM_ERROR_COUNT.labels(
+                    error_type="timeout"
+                ).inc()
+
                 raise HTTPException(
                     status_code=504,
                     detail="Worker request timed out",
                 ) from None
+
             except httpx.RequestError:
-                UPSTREAM_LATENCY.observe(time.perf_counter() - upstream_started)
-                UPSTREAM_ERROR_COUNT.labels(error_type="connection").inc()
+
+                UPSTREAM_LATENCY.observe(
+                    time.perf_counter() - upstream_started
+                )
+
+                UPSTREAM_ERROR_COUNT.labels(
+                    error_type="connection"
+                ).inc()
+
                 if attempt < resolved_settings.max_retries:
-                    await asyncio.sleep(0.05 * (2**attempt))
+                    await asyncio.sleep(0.05 * (2 ** attempt))
                     continue
+
                 raise HTTPException(
                     status_code=502,
                     detail="Worker is unavailable",
                 ) from None
+
             else:
-                UPSTREAM_LATENCY.observe(time.perf_counter() - upstream_started)
+                UPSTREAM_LATENCY.observe(
+                    time.perf_counter() - upstream_started
+                )
 
             last_status = response.status_code
+
             if response.status_code in (502, 503, 504):
+
                 UPSTREAM_ERROR_COUNT.labels(
                     error_type=f"status_{response.status_code}"
                 ).inc()
+
                 if attempt < resolved_settings.max_retries:
-                    await asyncio.sleep(0.05 * (2**attempt))
+                    await asyncio.sleep(0.05 * (2 ** attempt))
                     continue
+
                 if response.status_code == 504:
                     raise HTTPException(
                         status_code=504,
                         detail="Worker request timed out",
                     )
+
                 raise HTTPException(
                     status_code=502,
                     detail="Worker request failed",
                 )
 
             if response.status_code != 200:
+
                 UPSTREAM_ERROR_COUNT.labels(
                     error_type=f"status_{response.status_code}"
                 ).inc()
+
                 raise HTTPException(
                     status_code=502,
                     detail="Worker returned an unexpected status",
@@ -191,15 +266,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             try:
                 worker_json = response.json()
+
             except (json.JSONDecodeError, ValueError):
-                UPSTREAM_ERROR_COUNT.labels(error_type="invalid_json").inc()
+
+                UPSTREAM_ERROR_COUNT.labels(
+                    error_type="invalid_json"
+                ).inc()
+
                 raise HTTPException(
                     status_code=502,
                     detail="Worker returned invalid JSON",
                 ) from None
 
             if not isinstance(worker_json, dict):
-                UPSTREAM_ERROR_COUNT.labels(error_type="invalid_json").inc()
+
+                UPSTREAM_ERROR_COUNT.labels(
+                    error_type="invalid_json"
+                ).inc()
+
                 raise HTTPException(
                     status_code=502,
                     detail="Worker returned invalid JSON",
@@ -209,6 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 (time.perf_counter() - started) * 1000,
                 2,
             )
+
             return worker_json
 
         raise HTTPException(
@@ -220,26 +305,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health(
         client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
     ) -> dict[str, str]:
-        """Check whether the worker is reachable."""
-        upstream_started = time.perf_counter()
-        try:
-            response = await client.get("/health")
-        except httpx.RequestError:
-            UPSTREAM_ERROR_COUNT.labels(error_type="connection").inc()
-            return {"status": "degraded"}
-        finally:
-            UPSTREAM_LATENCY.observe(time.perf_counter() - upstream_started)
 
-        if response.status_code != 200:
-            UPSTREAM_ERROR_COUNT.labels(
-                error_type=f"status_{response.status_code}"
-            ).inc()
-            return {"status": "degraded"}
-        return {"status": "ok"}
+        async def check_worker(worker_url: str) -> bool:
+
+            upstream_started = time.perf_counter()
+
+            try:
+                response = await client.get(
+                    f"{worker_url}/health"
+                )
+
+                if response.status_code != 200:
+                    UPSTREAM_ERROR_COUNT.labels(
+                        error_type=f"status_{response.status_code}"
+                    ).inc()
+                    return False
+
+                return True
+
+            except httpx.RequestError:
+
+                UPSTREAM_ERROR_COUNT.labels(
+                    error_type="connection"
+                ).inc()
+
+                return False
+
+            finally:
+                UPSTREAM_LATENCY.observe(
+                    time.perf_counter() - upstream_started
+                )
+
+        results = await asyncio.gather(
+            *(
+                check_worker(url)
+                for url in resolved_settings.worker_urls
+            )
+        )
+
+        if any(results):
+            return {"status": "ok"}
+
+        return {"status": "degraded"}
 
     @app.get("/metrics")
     async def metrics() -> Response:
-        """Expose Prometheus metrics."""
+
         return Response(
             content=generate_latest(REGISTRY),
             headers={"Content-Type": CONTENT_TYPE_LATEST},
@@ -248,4 +359,4 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+app = create_app() 
