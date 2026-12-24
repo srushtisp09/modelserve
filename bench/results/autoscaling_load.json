@@ -1,0 +1,13 @@
+{
+  "target_rps": 8,
+  "duration_seconds": 90,
+  "elapsed_seconds": 89.95,
+  "status_counts": {
+    "200": 720
+  },
+  "dropped_requests": 0,
+  "successful_rps": 8.0,
+  "p50_ms": 78.0,
+  "p95_ms": 110.0,
+  "p99_ms": 1297.0
+}

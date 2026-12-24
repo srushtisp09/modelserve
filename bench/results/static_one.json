@@ -1,0 +1,13 @@
+{
+  "label": "static_one",
+  "target_rps": 8,
+  "duration_seconds": 90,
+  "status_counts": {
+    "200": 720
+  },
+  "dropped_requests": 0,
+  "successful_rps": 8.01,
+  "p50_ms": 62.0,
+  "p95_ms": 109.0,
+  "p99_ms": 125.0
+}

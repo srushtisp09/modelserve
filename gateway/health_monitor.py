@@ -21,13 +21,21 @@ class WorkerHealthMonitor:
         client: httpx.AsyncClient,
         interval_seconds: float = 5.0,
         timeout_seconds: float = 1.0,
+        failure_threshold: int = 1,
     ):
         self.load_balancer = load_balancer
         self.client = client
         self.interval_seconds = interval_seconds
         self.timeout_seconds = timeout_seconds
 
-    async def check_worker(self, worker_url: str) -> bool:
+        if failure_threshold < 1:
+            raise ValueError("Invalid failure threshold")
+
+        self.failure_threshold = failure_threshold
+
+    async def check_worker(
+        self, worker_url: str, *, strict: bool = False
+    ) -> bool:
         generation = await self.load_balancer.get_generation(worker_url)
 
         try:
@@ -42,9 +50,14 @@ class WorkerHealthMonitor:
         except (httpx.RequestError, TimeoutError):
             healthy = False
 
-        return await self.load_balancer.apply_probe_result(
-            worker_url, healthy, generation
+        state = await self.load_balancer.apply_probe_result(
+            worker_url,
+            healthy,
+            generation,
+            failure_threshold=self.failure_threshold,
         )
+
+        return (healthy and state) if strict else state
 
     async def check_all(self) -> dict[str, bool]:
 

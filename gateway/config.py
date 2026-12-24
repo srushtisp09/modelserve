@@ -36,6 +36,7 @@ class Settings:
     worker_urls: tuple[str, ...] = ()
     health_check_interval_seconds: float = 5.0
     health_check_timeout_seconds: float = 1.0
+    health_check_failure_threshold: int = 2
 
     def __post_init__(self):
         urls = self.worker_urls or (self.worker_url,)
@@ -70,6 +71,13 @@ def get_settings() -> Settings:
     health_timeout = float(
         os.environ.get("HEALTH_CHECK_TIMEOUT_SECONDS", "1")
     )
+
+    health_failures = int(
+        os.environ.get("HEALTH_CHECK_FAILURE_THRESHOLD", "2")
+    )
+
+    if health_failures < 1:
+        raise ValueError("Invalid health failure threshold")
 
     if not math.isfinite(health_interval) or health_interval <= 0:
         raise ValueError("Invalid health check interval")
@@ -111,4 +119,5 @@ def get_settings() -> Settings:
         max_retries=max_retries,
         health_check_interval_seconds=health_interval,
         health_check_timeout_seconds=health_timeout,
+        health_check_failure_threshold=health_failures,
     )

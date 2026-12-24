@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import os
 import json
 import logging
 import time
@@ -89,6 +91,10 @@ HEALTHY_WORKER_COUNT = Gauge(
 )
 
 
+class WorkerControlRequest(BaseModel):
+    worker_url: str
+
+
 class PredictRequest(BaseModel):
     """Request containing a batch of texts."""
 
@@ -148,12 +154,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         client=app.state.health_client,
         interval_seconds=settings.health_check_interval_seconds,
         timeout_seconds=settings.health_check_timeout_seconds,
+        failure_threshold=settings.health_check_failure_threshold,
     )
 
     app.state.health_monitor = monitor
     monitor_task = None
 
     try:
+        for worker in app.state.load_balancer.worker_urls:
+            await app.state.load_balancer.mark_unhealthy(worker)
+
         await monitor.check_all()
         monitor_task = asyncio.create_task(monitor.run())
         yield
@@ -213,7 +223,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for attempt in range(resolved_settings.max_retries + 1):
 
             worker_url = await app.state.load_balancer.next_worker(
-                exclude=attempted_workers
+                exclude=attempted_workers,
+                reserve=True,
             )
 
             if worker_url is None:
@@ -283,6 +294,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 UPSTREAM_LATENCY.observe(
                     time.perf_counter() - upstream_started
                 )
+
+            finally:
+                await app.state.load_balancer.release(worker_url)
 
             last_status = response.status_code
 
@@ -354,6 +368,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=502,
             detail=f"Worker request failed with status {last_status}",
         )
+
+    def authorize_admin(request: Request):
+        expected = os.environ.get("AUTOSCALER_ADMIN_KEY", "")
+        supplied = request.headers.get("X-Admin-Key", "")
+
+        if not expected or not hmac.compare_digest(
+            expected.encode(), supplied.encode()
+        ):
+            raise HTTPException(status_code=403, detail="Forbidden")
+
+
+    @app.get("/internal/workers/status", include_in_schema=False)
+    async def worker_status(request: Request):
+        authorize_admin(request)
+        return await app.state.load_balancer.status_snapshot()
+
+    @app.post("/internal/workers/drain", include_in_schema=False)
+    async def drain_worker(target: WorkerControlRequest, request: Request):
+        authorize_admin(request)
+
+        try:
+            inflight = await app.state.load_balancer.set_draining(
+                target.worker_url, True
+            )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Unknown worker")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+        return {"draining": True, "inflight": inflight}
+
+    @app.post("/internal/workers/resume", include_in_schema=False)
+    async def resume_worker(target: WorkerControlRequest, request: Request):
+        authorize_admin(request)
+
+        if target.worker_url not in app.state.load_balancer.worker_urls:
+            raise HTTPException(status_code=404, detail="Unknown worker")
+
+        healthy = await app.state.health_monitor.check_worker(
+            target.worker_url, strict=True
+        )
+
+        if not healthy:
+            raise HTTPException(status_code=409, detail="Worker not ready")
+
+        await app.state.load_balancer.set_draining(
+            target.worker_url, False
+        )
+
+        return {"draining": False}
 
     @app.get("/health")
     async def health() -> dict[str, str]:
